@@ -1,0 +1,22 @@
+{
+  "name": "The Old Bill",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  "overrideCommand": false,
+  "runArgs": ["--device=/dev/dri:/dev/dri"],
+  "mounts": [
+    "source=${localEnv:XDG_RUNTIME_DIR}/bus,target=/tmp/host-session-bus,type=bind"
+  ],
+  "remoteEnv": {
+    "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/host-session-bus",
+    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER": "env WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1",
+    "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER": "env WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": ["rust-lang.rust-analyzer"]
+    }
+  },
+  "remoteUser": "vscode"
+}
