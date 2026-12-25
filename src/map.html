@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>html, body, #map { height: 100%; margin: 0; } #map-error { position: absolute; top: 10px; left: 350px; right: 50px; padding: 8px; background: white; color: #a00000; font: 14px sans-serif; } body.dark #map-error, body.dark .maplibregl-popup-content { background: #252525; color: #f8f8f8; } body.dark .maplibregl-popup-close-button { color: #f8f8f8; } {{MAP_CSS}}</style>
+</head>
+<body>
+  <div id="map" aria-label="Map of approximate crime locations"></div>
+  <div id="map-error" role="alert" hidden></div>
+  <script>{{MAP_LIBRARY}}</script>
+  <script>
+    const errorBox = document.getElementById('map-error');
+    let map;
+    let latest = null;
+    let popup = null;
+    let dark = false;
+    let neighbourhoodsVisible = false;
+    const dataLayersVisible = {crimes: true, outcomes: false, stops: false};
+    let handlersInstalled = false;
+    function showMapError(message) {
+      errorBox.textContent = message;
+      errorBox.hidden = false;
+    }
+    try {
+      map = new maplibregl.Map({
+        container: 'map',
+        style: 'https://tiles.openfreemap.org/styles/liberty',
+        center: [-1.131592, 52.629729],
+        zoom: 15.5,
+        pitch: 60,
+        maxPitch: 75
+      });
+      const canvas = map.getCanvas();
+      let rightDrag = null;
+      canvas.addEventListener('mousedown', event => {
+        rightDrag = null;
+        if (event.button !== 2 || event.buttons !== 2) return;
+        event.preventDefault();
+        event.stopPropagation();
+        map.stop();
+        rightDrag = {x: event.clientX, y: event.clientY};
+      });
+      window.addEventListener('mousemove', event => {
+        if (!rightDrag) return;
+        // WebKitGTK on Wayland can report the right button as middle during motion.
+        if (!(event.buttons & (2 | 4))) {
+          rightDrag = null;
+          return;
+        }
+        event.preventDefault();
+        const dx = event.clientX - rightDrag.x;
+        const dy = event.clientY - rightDrag.y;
+        rightDrag = {x: event.clientX, y: event.clientY};
+        map.jumpTo({bearing: map.getBearing() + dx * 0.8, pitch: map.getPitch() - dy * 0.5});
+      }, true);
+      window.addEventListener('mouseup', event => {
+        if (event.button === 2 || !(event.buttons & (2 | 4))) rightDrag = null;
+      }, true);
+      window.addEventListener('blur', () => { rightDrag = null; });
+      canvas.addEventListener('contextmenu', event => event.preventDefault());
+      map.on('error', () => showMapError('Some map data could not be loaded. Check your connection.'));
+      map.on('style.load', () => {
+        if (!map.getLayer('building-3d')) {
+          const firstLabel = map.getStyle().layers.find(layer => layer.type === 'symbol');
+          map.addLayer({
+            id: 'building-3d', type: 'fill-extrusion', source: 'openmaptiles',
+            'source-layer': 'building', minzoom: 14,
+            filter: ['!', ['has', 'hide_3d']],
+            paint: {
+              'fill-extrusion-base': ['coalesce', ['get', 'render_min_height'], 0],
+              'fill-extrusion-height': ['coalesce', ['get', 'render_height'], 0],
+              'fill-extrusion-color': '#444a52',
+              'fill-extrusion-opacity': 0.85
+            }
+          }, firstLabel && firstLabel.id);
+        }
+        map.addSource('neighbourhoods', {
+          type: 'geojson',
+          data: {type: 'FeatureCollection', features: latest ? latest.neighbourhoods : []}
+        });
+        map.addLayer({
+          id: 'neighbourhood-fill', type: 'fill', source: 'neighbourhoods',
+          layout: {visibility: neighbourhoodsVisible ? 'visible' : 'none'},
+          paint: {'fill-color': '#438bd1', 'fill-opacity': 0.12}
+        }, 'building-3d');
+        map.addLayer({
+          id: 'neighbourhood-outline', type: 'line', source: 'neighbourhoods',
+          layout: {visibility: neighbourhoodsVisible ? 'visible' : 'none'},
+          paint: {'line-color': dark ? '#80c6ff' : '#1864a5', 'line-width': 2, 'line-opacity': 0.85}
+        });
+        map.addSource('crimes', {
+          type: 'geojson',
+          data: {type: 'FeatureCollection', features: latest ? latest.features : []},
+          cluster: true,
+          maxzoom: 20,
+          clusterMaxZoom: 18,
+          clusterRadius: 35
+        });
+        map.addLayer({
+          id: 'crime-clusters', type: 'circle', source: 'crimes',
+          filter: ['has', 'point_count'],
+          paint: {'circle-color': '#b83244', 'circle-radius': 18, 'circle-stroke-color': '#fff', 'circle-stroke-width': 2}
+        });
+        map.addLayer({
+          id: 'crime-cluster-count', type: 'symbol', source: 'crimes',
+          filter: ['has', 'point_count'],
+          layout: {'text-field': ['get', 'point_count_abbreviated'], 'text-font': ['Noto Sans Bold'], 'text-size': 12},
+          paint: {'text-color': '#fff'}
+        });
+        map.addLayer({
+          id: 'crime-points', type: 'circle', source: 'crimes',
+          filter: ['!', ['has', 'point_count']],
+          paint: {'circle-color': '#b83244', 'circle-radius': 7, 'circle-stroke-color': '#fff', 'circle-stroke-width': 2}
+        });
+        for (const [source, color] of [['outcomes', '#8a4bab'], ['stops', '#dc851c']]) {
+          map.addSource(source, {
+            type: 'geojson',
+            data: {type: 'FeatureCollection', features: latest ? latest[source] : []}
+          });
+          map.addLayer({
+            id: source + '-points', type: 'circle', source,
+            layout: {visibility: dataLayersVisible[source] ? 'visible' : 'none'},
+            paint: {'circle-color': color, 'circle-radius': 7, 'circle-stroke-color': '#fff', 'circle-stroke-width': 2}
+          });
+        }
+        for (const layer of ['crime-clusters', 'crime-cluster-count', 'crime-points']) {
+          map.setLayoutProperty(layer, 'visibility', dataLayersVisible.crimes ? 'visible' : 'none');
+        }
+        if (handlersInstalled) return;
+        handlersInstalled = true;
+        map.on('click', 'crime-clusters', async event => {
+          try {
+            const feature = event.features[0];
+            const zoom = await map.getSource('crimes').getClusterExpansionZoom(feature.properties.cluster_id);
+            map.easeTo({center: feature.geometry.coordinates, zoom});
+          } catch (error) {
+            showMapError('Could not expand the crime cluster: ' + error.message);
+          }
+        });
+        map.on('click', 'crime-points', event => {
+          const features = map.queryRenderedFeatures(event.point, {layers: ['crime-points']});
+          const content = document.createElement('div');
+          const heading = document.createElement('strong');
+          heading.textContent = 'Approximate crime locations';
+          content.appendChild(heading);
+          features.slice(0, 20).forEach(feature => {
+            const item = document.createElement('p');
+            item.textContent = feature.properties.description;
+            content.appendChild(item);
+          });
+          if (features.length > 20) {
+            const more = document.createElement('p');
+            more.textContent = `And ${features.length - 20} more. See the results list.`;
+            content.appendChild(more);
+          }
+          if (popup) popup.remove();
+          popup = new maplibregl.Popup().setLngLat(event.lngLat).setDOMContent(content).addTo(map);
+        });
+        for (const source of ['outcomes', 'stops']) {
+          map.on('click', source + '-points', event => {
+            const content = document.createElement('div');
+            content.textContent = event.features[0].properties.description;
+            if (popup) popup.remove();
+            popup = new maplibregl.Popup().setLngLat(event.lngLat).setDOMContent(content).addTo(map);
+          });
+        }
+        map.on('click', 'neighbourhood-fill', event => {
+          if (map.queryRenderedFeatures(event.point, {layers: ['crime-points', 'crime-clusters', 'outcomes-points', 'stops-points']}).length) return;
+          const content = document.createElement('div');
+          content.textContent = event.features[0].properties.name;
+          if (popup) popup.remove();
+          popup = new maplibregl.Popup().setLngLat(event.lngLat).setDOMContent(content).addTo(map);
+        });
+      });
+    } catch (error) {
+      showMapError('Could not initialize the map: ' + error.message);
+    }
+    function updateCrimeMap(data, recenter = true) {
+      latest = data;
+      if (!map) throw new Error('The map could not be initialized.');
+      if (popup) {
+        popup.remove();
+        popup = null;
+      }
+      if (map.getSource('crimes')) {
+        map.getSource('crimes').setData({type: 'FeatureCollection', features: data.features});
+      }
+      if (map.getSource('neighbourhoods')) {
+        map.getSource('neighbourhoods').setData({type: 'FeatureCollection', features: data.neighbourhoods});
+      }
+      for (const source of ['outcomes', 'stops']) {
+        if (map.getSource(source)) {
+          map.getSource(source).setData({type: 'FeatureCollection', features: data[source]});
+        }
+      }
+      if (recenter) map.jumpTo({center: [data.lng, data.lat], zoom: 15.5, pitch: 60});
+    }
+    function addNeighbourhoods(features) {
+      if (!latest) throw new Error('The map is not ready.');
+      latest.neighbourhoods.push(...features);
+      if (map.getSource('neighbourhoods')) {
+        map.getSource('neighbourhoods').setData({type: 'FeatureCollection', features: latest.neighbourhoods});
+      }
+    }
+    function clearNeighbourhoods() {
+      if (latest) latest.neighbourhoods = [];
+      if (map.getSource('neighbourhoods')) {
+        map.getSource('neighbourhoods').setData({type: 'FeatureCollection', features: []});
+      }
+    }
+    function setNeighbourhoodVisibility(visible) {
+      neighbourhoodsVisible = visible;
+      if (!map) throw new Error('The map could not be initialized.');
+      for (const layer of ['neighbourhood-fill', 'neighbourhood-outline']) {
+        if (map.getLayer(layer)) map.setLayoutProperty(layer, 'visibility', visible ? 'visible' : 'none');
+      }
+      if (!visible && popup) {
+        popup.remove();
+        popup = null;
+      }
+    }
+    function setDataLayerVisibility(source, visible) {
+      if (!(source in dataLayersVisible)) throw new Error('Unknown map layer.');
+      dataLayersVisible[source] = visible;
+      const layers = source === 'crimes'
+        ? ['crime-clusters', 'crime-cluster-count', 'crime-points']
+        : [source + '-points'];
+      for (const layer of layers) {
+        if (map.getLayer(layer)) map.setLayoutProperty(layer, 'visibility', visible ? 'visible' : 'none');
+      }
+      if (!visible && popup) { popup.remove(); popup = null; }
+    }
+    function updateMapTheme(isDark) {
+      if (!map) throw new Error('The map could not be initialized.');
+      if (dark === isDark) return;
+      dark = isDark;
+      document.body.classList.toggle('dark', dark);
+      map.setStyle('https://tiles.openfreemap.org/styles/' + (dark ? 'dark' : 'liberty'), {diff: false});
+    }
+  </script>
+</body>
+</html>

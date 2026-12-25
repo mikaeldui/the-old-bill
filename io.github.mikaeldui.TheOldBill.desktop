@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=The Old Bill
+Comment=Explore UK police crime data
+Exec=the-old-bill
+Icon=io.github.mikaeldui.TheOldBill
+Terminal=false
+Type=Application
+Categories=Education;Geography;
